@@ -824,12 +824,23 @@
     return { date: r.date, teacherId: r.teacherId, teacherName: t ? t.name : r.teacherId, store: r.store, start: r.start, end: r.end,
       slotStart: r.slotStart, slotEnd: r.slotEnd, reason: r.reason || '', fromWish: r.fromWish !== false, changed: !!r.changed };
   }
-  /** 選ばれていて対象になる、午前も画面から予約できる先生の名前（2026-12-21。core.mjs の earlyTeacherNames と同じ条件） */
+  /** この生徒さんが選べる、午前も画面から予約できる先生（2026-12-29：いま選んでいるかは見ない。core.mjs の earlyTeacherRows と同じ条件） */
   function planEarlyTeachers(input) {
     var s = input.student;
     return input.teachers.filter(function (t) {
-      return t.selfEarly && !t.noSelf && t.active && input.teacherIds.indexOf(t.id) >= 0 && t.courses.indexOf(s.course) >= 0 && t.stores.indexOf(s.store) >= 0;
-    }).map(function (t) { return t.name; });
+      return t.selfEarly && !t.noSelf && t.active && t.courses.indexOf(s.course) >= 0 && t.stores.indexOf(s.store) >= 0;
+    });
+  }
+  /** 午前の先生の、平日の出勤の枠のうち、いちばん早い始まり（分。2026-12-29。core.mjs の earlyFromOf と同じ条件）。平日の設定の始まりより早い枠がなければ null */
+  function planEarlyFrom(input) {
+    var s = input.student, mon = input.settings.selfHours && input.settings.selfHours['月'];
+    if (!mon) return null;
+    var ids = planEarlyTeachers(input).map(function (t) { return t.id; });
+    var starts = input.slots.filter(function (sl) {
+      return ids.indexOf(sl.teacherId) >= 0 && sl.date.substring(0, 7) === input.targetMonth && (!sl.store || sl.store === s.store) &&
+        ['土', '日'].indexOf(WD[ymdToDate(sl.date).getDay()]) < 0 && sl.start < mon[0];
+    }).map(function (sl) { return sl.start; });
+    return starts.length ? Math.min.apply(null, starts) : null;
   }
   /** API（core.mjs）の calendar・candidates と同じ結果を、端末の中で作る（2026-10-21：propose・alternatives は candidates に置き換えた） */
   var PLAN_ACTIONS = {
@@ -855,7 +866,11 @@
       // 午前も画面から予約できる先生（2026-12-21 社長。logic-teian.md 13章。API の calendar と同じ）
       var earlyDays = {};
       if (typeof tnEarlyDay === 'function') dates.forEach(function (dt) { if (tnEarlyDay(input, dt)) earlyDays[dt] = true; });
-      return { ok: true, month: month, days: days, count: tnCount(input), limit: bookingLimit(month, s), selfHours: input.settings.selfHours || null, earlyDays: earlyDays, earlyTeachers: planEarlyTeachers(input) };
+      var res = { ok: true, month: month, days: days, count: tnCount(input), limit: bookingLimit(month, s), selfHours: input.settings.selfHours || null, earlyDays: earlyDays,
+        earlyTeachers: planEarlyTeachers(input).map(function (t) { return t.name; }) };
+      var from = planEarlyFrom(input);
+      if (from !== null) res.earlyFrom = from;   // カレンダーの下の「平日 10:00〜21:00」の始まり（2026-12-29）
+      return res;
     },
     candidates: function (p) {
       var input = planInput(Object.assign({}, p, { wishDates: [p.date], wishBands: (p.bands || []).slice(0, 1) }));
@@ -995,29 +1010,45 @@
     if (w && early) w = [0, w[1]];
     return !w || Math.max(w[0], band[2]) > Math.min(w[1] - m, band[3] - 1);
   }
-  /** カレンダーの下の案内：画面から予約できる時間（設定から作る） */
-  function selfHoursNote(sh, earlyTeachers) {
+  /** 「Sergio先生・Pascale先生」の形 */
+  function senseiNames(names) { return names.map(function (n) { return n + '先生'; }).join('・'); }
+  /** 画面から予約できない時間帯の文（2026-12-29 社長）。平日の「始まりより前」で、午前も画面から予約できる先生がほかにいるときは、その先生のお名前を出す。
+   *  日曜・土曜や、終わりの時刻のあとは、いつもの文。cal＝空き状況の応答、bands＝LINE だけの時間帯の名前 */
+  function lineOnlyText(cal, ymd, bands) {
+    var wd = WD[ymdToDate(ymd).getDay()], names = (cal && cal.earlyTeachers) || [];
+    if (!names.length || !(cal.earlyFrom >= 0) || wd === '土' || wd === '日') return LINE_ONLY;
+    // 始まりを 0 にすれば取れる時間帯＝「平日の始まりより前」だけが理由
+    var early = BANDS.filter(function (b) { return bands.indexOf(b[0]) >= 0; }).every(function (b) { return !lineOnlyBand(cal.selfHours, ymd, b, true); });
+    return early ? senseiNames(names) + '以外は、LINE のメッセージでご予約ください。' : LINE_ONLY;
+  }
+  /** カレンダーの下の案内：画面から予約できる時間（設定から作る）。
+   *  earlyFrom＝午前も画面から予約できる先生の、平日のいちばん早い始まり（2026-12-29 社長：平日をその時刻から書き、だれの時間かを ※ で添える） */
+  function selfHoursNote(sh, earlyTeachers, earlyFrom) {
     if (!sh) return null;
     var span = function (w) { return hm(w[0]) + '〜' + hm(w[1]); };
     var wk = ['月', '火', '水', '木', '金'], same = wk.every(function (d) { return sh[d] && sh['月'] && sh[d][0] === sh['月'][0] && sh[d][1] === sh['月'][1]; });
     var ok = [], line = [];
-    if (same) ok.push('平日 ' + span(sh['月'])); else wk.forEach(function (d) { if (sh[d]) ok.push(d + '曜 ' + span(sh[d])); else line.push(d + '曜日'); });
+    var early = same && !!earlyTeachers && earlyTeachers.length > 0 && earlyFrom < sh['月'][0];   // earlyFrom がなければ false
+    if (early) ok.push('平日 ' + span([earlyFrom, sh['月'][1]])); else if (same) ok.push('平日 ' + span(sh['月'])); else wk.forEach(function (d) { if (sh[d]) ok.push(d + '曜 ' + span(sh[d])); else line.push(d + '曜日'); });
     if (sh['土']) ok.push('土曜 ' + span(sh['土'])); else line.push('土曜日');
     if (!sh['日']) line.push('日曜日'); else ok.push('日曜 ' + span(sh['日']));
     // 見出し＋1 行に 1 つ、の 2 つの囲みに（2026-12-16 にん：2 行の文だと、折り返しで切れ目が分かりにくい）
     return h('div', { class: 'selfnote' }, [
-      h('div', { class: 'sn' }, [h('div', { class: 'sn-t' }, ['この画面から予約できる時間'])].concat(ok.map(function (x) {
+      h('div', { class: 'sn' }, [h('div', { class: 'sn-t' }, ['この画面から予約できる時間'])].concat(ok.map(function (x, n) {
         var i = x.indexOf(' ');
-        return h('div', { class: 'sn-r' }, [h('span', { class: 'sn-d' }, [x.substring(0, i)]), h('b', {}, [x.substring(i + 1)])]);
-      }), earlyNote(sh, earlyTeachers))),
-      h('div', { class: 'sn' }, [h('div', { class: 'sn-t' }, ['LINE のメッセージで予約する時間']),
-        h('div', {}, [(line.length ? line.join('・') + 'と、' : '') + '上の時間以外'])]),
+        return h('div', { class: 'sn-r' }, [h('span', { class: 'sn-d' }, [x.substring(0, i)]), h('div', {}, [h('b', {}, [x.substring(i + 1)]),
+          early && n === 0 ? h('div', { class: 'small' }, ['※ ' + span([earlyFrom, sh['月'][0]]) + ' は、' + senseiNames(earlyTeachers) + 'のみ']) : null])]);
+      }), !same && earlyFrom >= 0 ? earlyNote(sh, earlyTeachers) : [])),
+      h('div', { class: 'sn' }, [h('div', { class: 'sn-t' }, ['LINE のメッセージで予約する時間'])].concat(early
+        ? [senseiNames(earlyTeachers) + '以外の、平日 ' + hm(sh['月'][0]) + ' より前'].concat(line.length ? [line.join('・')] : [], ['上の時間以外']).map(function (x) {
+          return h('div', { style: 'padding-left:1em;text-indent:-1em' }, ['・' + x]); })
+        : [h('div', {}, [(line.length ? line.join('・') + 'と、' : '') + '上の時間以外'])])),
     ]);
   }
-  /** 午前も画面から予約できる先生の一行（2026-12-21 社長）。平日（月）の開始が 0 や設定なしのときは出さない */
+  /** 午前も画面から予約できる先生の一行（2026-12-21 社長）。平日の時間が曜日でそろっていないときだけ使う（2026-12-29）。平日（月）の開始が 0 や設定なしのときは出さない */
   function earlyNote(sh, names) {
     if (!names || !names.length || !sh['月'] || !sh['月'][0]) return [];
-    return [h('div', { class: 'small', style: 'margin-top:4px' }, [names.map(function (n) { return n + '先生'; }).join('・') + 'は、平日 ' + hm(sh['月'][0]) + ' より前の時間も、この画面から予約できます。'])];
+    return [h('div', { class: 'small', style: 'margin-top:4px' }, [senseiNames(names) + 'は、平日 ' + hm(sh['月'][0]) + ' より前の時間も、この画面から予約できます。'])];
   }
   /** 画面③：日を 1 つ選び、その日の時間帯を 1 つ選ぶ（docs/screen-line.md 8.2。時間帯は 1 つだけ＝2026-12-10 社長） */
   function drawCalendar() {
@@ -1075,9 +1106,9 @@
         h('div', { class: 'sec-title' }, [dispDate(selectedDay) + ' の時間帯を選んでください', h('span', { class: 'muted small' }, ['（1つ）'])]),
         h('div', { class: 'chips' }, bandBtns),
         B.bandNote ? msg(B.bandNote, 'warn') : null,
-        lineSel.length ? msg('「' + lineSel.join('・') + '」：' + LINE_ONLY, 'info') : null,
+        lineSel.length ? msg('「' + lineSel.join('・') + '」：' + lineOnlyText(r, selectedDay, lineSel), 'info') : null,
       ]) : h('p', { class: 'cal-hint' }, ['日を押すと、時間帯を選べます。']),
-      selfHoursNote(r.selfHours, r.earlyTeachers),
+      selfHoursNote(r.selfHours, r.earlyTeachers, r.earlyFrom),
       B.months.length === 1 ? h('p', { class: 'muted small' }, ['翌月分の予約は ' + B.releaseDay + '日 ' + B.releaseTime + ' から受け付けます']) : null,
     ];
     render(title, body, [
@@ -1122,8 +1153,9 @@
     var lb = (B.lineBands || []).filter(function (x) { return B.wishBands.indexOf(x) >= 0; });
     var openLabel = B.wishBands.filter(function (x) { return lb.indexOf(x) < 0; }).join('・');
     var allLine = lb.length && lb.length === B.wishBands.length;
+    var lineText = lineOnlyText(B.cal[B.wishDate.substring(0, 7)], B.wishDate, lb);
     var first = B.cands[0];
-    var head = allLine ? msg(dayLabel + ' の ' + bandLabel + '：' + LINE_ONLY, 'info')
+    var head = allLine ? msg(dayLabel + ' の ' + bandLabel + '：' + lineText, 'info')
       : first
       ? h('p', {}, [dayLabel + ' の ' + openLabel + ' で、空いている時間です（1 回 ' + (first.end - first.start) + ' 分）。始まりの時間を 1 つ選んでください。'])
       : msg(dayLabel + ' の ' + openLabel + ' には空きがありません。別の日か時間帯を選ぶか、LINE でご相談ください。', 'warn');
@@ -1137,7 +1169,7 @@
         h('div', { class: 'tgrid' }, g.items),
       ]);
     })).concat([
-      (lb.length && !allLine) ? msg('「' + lb.join('・') + '」：' + LINE_ONLY, 'info') : null,
+      (lb.length && !allLine) ? msg('「' + lb.join('・') + '」：' + lineText, 'info') : null,
       h('p', { class: 'muted small' }, ['ご希望の時間がない場合は、この LINE のトークでご相談ください。']),   // 常に出す（社長）
     ]);
     render(B.mode === '振替' ? '振替先：' + dayLabel + ' の空き' : dayLabel + ' の空き', body, first ? [picked, go] : [go]);
